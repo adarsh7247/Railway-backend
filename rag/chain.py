@@ -13,6 +13,29 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================
+# PERFORMANCE CACHE (NO LOGIC CHANGE)
+# ============================================================
+
+_CACHED_RETRIEVER = None
+_CACHED_LLM = None
+_RESPONSE_CACHE = {}
+
+
+def _get_cached_retriever():
+    global _CACHED_RETRIEVER
+    if _CACHED_RETRIEVER is None:
+        _CACHED_RETRIEVER = get_retriever()
+    return _CACHED_RETRIEVER
+
+
+def _get_cached_llm():
+    global _CACHED_LLM
+    if _CACHED_LLM is None:
+        _CACHED_LLM = get_llm()
+    return _CACHED_LLM
+
+
+# ============================================================
 # HELPER FUNCTION: CONVERT RESPONSE INTO TEXT
 # ============================================================
 
@@ -113,12 +136,18 @@ def ask_rag(question):
         }
 
     question = question.strip()
+    cache_key = question.lower()
 
     try:
 
         logger.info("====================================")
         logger.info("RAILVISION RAG STARTED")
         logger.info("QUESTION: %s", question)
+
+        # Return instantly if identical question was already answered
+        if cache_key in _RESPONSE_CACHE:
+            logger.info("Returned cached response.")
+            return _RESPONSE_CACHE[cache_key]
 
         # =========================================
         # CHECK DJANGO DATABASE FIRST
@@ -148,10 +177,10 @@ def ask_rag(question):
         # =========================================
 
         # ----------------------------------------------------
-        # 2. GET RETRIEVER
+        # 2. GET RETRIEVER (CACHED)
         # ----------------------------------------------------
 
-        retriever = get_retriever()
+        retriever = _get_cached_retriever()
 
         if retriever is None:
             raise ValueError("Retriever initialization failed.")
@@ -168,28 +197,7 @@ def ask_rag(question):
         )
 
         # ----------------------------------------------------
-        # 4. DEBUG RETRIEVED DOCUMENTS
-        # ----------------------------------------------------
-
-        for index, doc in enumerate(documents):
-
-            logger.info(
-                "DOCUMENT NUMBER: %s",
-                index + 1
-            )
-
-            logger.info(
-                "DOCUMENT CONTENT: %s",
-                doc.page_content
-            )
-
-            logger.info(
-                "DOCUMENT METADATA: %s",
-                doc.metadata
-            )
-
-        # ----------------------------------------------------
-        # 5. HANDLE NO DOCUMENTS
+        # 4. HANDLE NO DOCUMENTS
         # ----------------------------------------------------
 
         if not documents:
@@ -207,7 +215,7 @@ def ask_rag(question):
             }
 
         # ----------------------------------------------------
-        # 6. PREPARE CONTEXT
+        # 5. PREPARE CONTEXT
         # ----------------------------------------------------
 
         context_parts = []
@@ -223,13 +231,13 @@ def ask_rag(question):
         context = "\n\n".join(context_parts)
 
         # ----------------------------------------------------
-        # 7. EXTRACT SOURCES
+        # 6. EXTRACT SOURCES
         # ----------------------------------------------------
 
         sources = extract_sources(documents)
 
         # ----------------------------------------------------
-        # 8. VALIDATE CONTEXT
+        # 7. VALIDATE CONTEXT
         # ----------------------------------------------------
 
         if not context.strip():
@@ -251,7 +259,7 @@ def ask_rag(question):
         )
 
         # ----------------------------------------------------
-        # 9. CREATE PROMPT
+        # 8. CREATE PROMPT
         # ----------------------------------------------------
 
         prompt = create_prompt(
@@ -260,22 +268,35 @@ def ask_rag(question):
         )
 
         # ----------------------------------------------------
-        # 10. GET GEMINI LLM
+        # 9. GET GEMINI LLM (CACHED)
         # ----------------------------------------------------
 
-        llm = get_llm()
+        llm = _get_cached_llm()
 
         if llm is None:
             raise ValueError("LLM initialization failed.")
 
         # ----------------------------------------------------
-        # 11. GENERATE ANSWER
+        # 10. GENERATE ANSWER (WITH 503 HANDLING)
         # ----------------------------------------------------
 
-        response = llm.invoke(prompt)
+        try:
+            response = llm.invoke(prompt)
+        except Exception as llm_error:
+            error_msg = str(llm_error)
+            if "503" in error_msg or "UNAVAILABLE" in error_msg:
+                logger.warning("Gemini API temporarily overloaded (503): %s", error_msg)
+                return {
+                    "answer": (
+                        "The AI model is currently experiencing high traffic. "
+                        "Please wait 10 seconds and ask your question again."
+                    ),
+                    "sources": sources,
+                }
+            raise
 
         # ----------------------------------------------------
-        # 12. EXTRACT ANSWER
+        # 11. EXTRACT ANSWER
         # ----------------------------------------------------
 
         answer = extract_answer_text(
@@ -290,13 +311,8 @@ def ask_rag(question):
             )
 
         # ----------------------------------------------------
-        # 13. FINAL DEBUG
+        # 12. FINAL DEBUG
         # ----------------------------------------------------
-
-        logger.info(
-            "GENERATED ANSWER: %s",
-            answer
-        )
 
         logger.info(
             "SOURCE COUNT: %s",
@@ -307,10 +323,10 @@ def ask_rag(question):
         logger.info("====================================")
 
         # ----------------------------------------------------
-        # 14. RETURN FINAL RESULT
+        # 13. RETURN FINAL RESULT
         # ----------------------------------------------------
 
-        return {
+        result = {
 
             "answer": answer,
 
@@ -318,8 +334,13 @@ def ask_rag(question):
 
         }
 
+        if len(_RESPONSE_CACHE) < 100:
+            _RESPONSE_CACHE[cache_key] = result
+
+        return result
+
     # --------------------------------------------------------
-    # 15. ERROR HANDLING
+    # 14. ERROR HANDLING
     # --------------------------------------------------------
 
     except Exception:

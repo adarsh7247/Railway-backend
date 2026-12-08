@@ -5,7 +5,8 @@ import secrets
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
-
+from django.conf import settings
+from django.core.files.storage import FileSystemStorage
 
 # ============================================================
 # STATION MODEL
@@ -251,7 +252,9 @@ class AdminEmailOTP(models.Model):
 # ============================================================
 # DOCUMENT MANAGEMENT MODEL
 # ============================================================
-
+railway_document_storage = FileSystemStorage(
+    location=settings.BASE_DIR / "railway_documents"
+)
 class RailwayDocument(models.Model):
 
     DOCUMENT_STATUS = [
@@ -275,11 +278,10 @@ class RailwayDocument(models.Model):
         max_length=100,
         blank=True
     )
-
     file = models.FileField(
-        upload_to="railway_documents/%Y/%m/"
-    )
-
+    storage=railway_document_storage,
+    upload_to="%Y/%m/"
+)
     original_filename = models.CharField(
         max_length=255,
         blank=True

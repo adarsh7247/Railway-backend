@@ -9,9 +9,19 @@ from .config import (
 
 
 def get_llm():
-
-    return ChatGoogleGenerativeAI(
-        model=GEMINI_MODEL,
-        google_api_key=GOOGLE_API_KEY,
-        temperature=0.2
-    )
+    try:
+        return ChatGoogleGenerativeAI(
+            model=GEMINI_MODEL,
+            google_api_key=GOOGLE_API_KEY,
+            temperature=0.2,
+            max_output_tokens=280,
+            thinking_budget=0,
+        )
+    except TypeError:
+        # Fallback if installed langchain-google-genai version or model doesn't accept thinking_budget
+        return ChatGoogleGenerativeAI(
+            model=GEMINI_MODEL,
+            google_api_key=GOOGLE_API_KEY,
+            temperature=0.2,
+            max_output_tokens=280,
+        )

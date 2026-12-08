@@ -425,6 +425,90 @@ def ingest_documents():
 
 
 # ==================================================
+# ==================================================
+# 8. DJANGO ADMIN DOCUMENT INGESTION
+# ==================================================
+
+
+def process_railway_document(railway_document):
+    """Index one approved Django RailwayDocument in the configured Chroma collection."""
+    if not railway_document.file:
+        raise ValueError("The railway document has no uploaded file.")
+
+    file_path = Path(railway_document.file.path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Uploaded file not found: {file_path}")
+
+    text = extract_text(file_path)
+    normalized_text = re.sub(r"\s+", " ", text or "").strip()
+    if len(normalized_text) < 50:
+        raise ValueError(
+            "The uploaded file contains no usable text. "
+            "Scanned PDFs need OCR before RAG indexing."
+        )
+
+    chunks = splitter.split_text(text)
+    if not chunks:
+        raise ValueError("No text chunks were generated.")
+
+    document_id = str(railway_document.pk)
+    source_name = railway_document.file.name.replace("\\", "/")
+    title = railway_document.title or file_path.stem
+    category = railway_document.category or "Railway Documents"
+
+    ids, metadatas = [], []
+    for chunk_index, chunk in enumerate(chunks):
+        stable_key = f"django-railway-document|{document_id}|{chunk_index}"
+        ids.append(hashlib.sha256(stable_key.encode("utf-8")).hexdigest())
+        metadatas.append({
+            "source": source_name,
+            "title": title,
+            "category": category,
+            "source_url": "",
+            "effective_date": "unknown",
+            "last_verified": "unknown",
+            "chunk": chunk_index,
+            "chunk_hash": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+            "django_document_id": document_id,
+        })
+
+    vectorstore = get_vectorstore()
+    # Upsert current chunks, then remove obsolete trailing chunks from older runs.
+    vectorstore.add_texts(texts=chunks, metadatas=metadatas, ids=ids)
+    collection = vectorstore._collection
+    existing = collection.get(
+        where={"django_document_id": document_id},
+        include=[],
+    )
+    old_ids = set(existing.get("ids", []))
+    stale_ids = list(old_ids - set(ids))
+    if stale_ids:
+        collection.delete(ids=stale_ids)
+
+    return len(chunks)
+
+
+def delete_railway_document_vectors(railway_document_id):
+    """
+    Delete only the Chroma chunks created for one Django RailwayDocument.
+    Legacy documents in documents/ and railway_documents/ are untouched.
+    """
+    document_id = str(railway_document_id)
+    vectorstore = get_vectorstore()
+    collection = vectorstore._collection
+
+    existing = collection.get(
+        where={"django_document_id": document_id},
+        include=[],
+    )
+    vector_ids = existing.get("ids", [])
+
+    if vector_ids:
+        collection.delete(ids=vector_ids)
+
+    return len(vector_ids)
+
+
 # 8. MAIN
 # ==================================================
 

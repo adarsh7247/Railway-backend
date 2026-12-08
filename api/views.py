@@ -4,13 +4,14 @@ import re
 import logging
 import hashlib
 import secrets
+import threading
 from pathlib import Path
 from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.mail import send_mail
-from django.db import transaction, IntegrityError
+from django.db import close_old_connections, transaction, IntegrityError
 from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
@@ -46,6 +47,7 @@ from .serializers import RailwayDocumentSerializer
 from .serializers import UserManagementSerializer
 
 from rag.chain import ask_rag
+from rag.ingest import process_railway_document
 from .models import Station, Platform, Facility
 from io import BytesIO
 from PyPDF2 import PdfReader
@@ -195,16 +197,6 @@ def rag_query(request):
 # ============================================================
 # ============================================================
 # STATION MANAGEMENT - CRUD APIs
-# ============================================================
-#
-# GET    /api/stations/                  -> List all stations
-# POST   /api/stations/                  -> Create a station
-# GET    /api/stations/<station_id>/     -> Get station details
-# PUT    /api/stations/<station_id>/     -> Update a station
-# DELETE /api/stations/<station_id>/     -> Delete a station
-#
-# GET is public. POST, PUT and DELETE require an active staff user.
-# Every successful create/update/delete writes an ActivityLog.
 # ============================================================
 
 
@@ -1653,6 +1645,35 @@ def admin_facility_detail(request, facility_id):
     return Response({"success": True, "message": "Facility updated.", "facility": serializer.data})
 
 
+def _index_document_in_background(document_id):
+    """Index an approved document into Chroma without blocking the API."""
+    close_old_connections()
+    try:
+        document = RailwayDocument.objects.get(pk=document_id)
+    except RailwayDocument.DoesNotExist:
+        logger.error("Cannot index missing document %s", document_id)
+        return
+    try:
+        chunks_count = process_railway_document(document)
+        RailwayDocument.objects.filter(pk=document_id).update(
+            processing_status="Completed",
+            processing_error="",
+            is_indexed=True,
+        )
+        logger.info(
+            "Indexed RailwayDocument %s (%s chunks)", document_id, chunks_count
+        )
+    except Exception as exc:
+        logger.exception(
+            "RAG indexing failed for RailwayDocument id=%s", document_id
+        )
+        RailwayDocument.objects.filter(pk=document_id).update(
+            processing_status="Failed",
+            processing_error=str(exc)[:5000],
+            is_indexed=False,
+        )
+
+
 # ------------------------- RAILWAY DOCUMENT ADMIN CRUD -------------------------
 
 @api_view(["GET", "POST"])
@@ -1709,14 +1730,76 @@ def admin_document_detail(request, document_id):
 
     if request.method == "DELETE":
         title = document.title
-        document.delete()
-        ActivityLog.objects.create(
-            action=f"Document {title} deleted",
-            performed_by=get_station_admin_name(request),
-            activity_type="delete",
-            description=f"Document {title} deleted.",
+        file_name = document.file.name if document.file else ""
+        document_pk = document.pk
+
+        # Remove only this Django document's vectors. If Chroma deletion fails,
+        # keep the database row and uploaded file so the operation can be retried.
+        try:
+            from rag.ingest import delete_railway_document_vectors
+            deleted_chunks = delete_railway_document_vectors(document_pk)
+        except Exception:
+            logger.exception(
+                "Could not delete Chroma vectors for RailwayDocument %s",
+                document_pk,
+            )
+            return Response(
+                {
+                    "success": False,
+                    "message": (
+                        "Document could not be deleted from the RAG index. "
+                        "Database record and uploaded file were kept. Please retry."
+                    ),
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # Delete the database record and activity entry together.
+        with transaction.atomic():
+            document.delete()
+            ActivityLog.objects.create(
+                action=f"Document {title} deleted",
+                performed_by=get_station_admin_name(request),
+                activity_type="delete",
+                description=(
+                    f"Document {title} deleted; "
+                    f"{deleted_chunks} indexed chunk(s) removed from Chroma."
+                ),
+            )
+
+        # FileField does not remove the physical file automatically on model.delete().
+        # Delete only the uploaded media file belonging to this document.
+        if file_name:
+            try:
+                document.file.storage.delete(file_name)
+            except Exception:
+                logger.exception(
+                    "Database document %s deleted, but media file %s could not be removed",
+                    document_pk,
+                    file_name,
+                )
+                return Response(
+                    {
+                        "success": True,
+                        "message": (
+                            "Document record and RAG chunks deleted, but the uploaded "
+                            "file could not be removed from storage. Check backend logs."
+                        ),
+                        "deleted_chunks": deleted_chunks,
+                        "file_deleted": False,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Document, uploaded file, and RAG index entries deleted.",
+                "deleted_chunks": deleted_chunks,
+                "file_deleted": bool(file_name),
+            },
+            status=status.HTTP_200_OK,
         )
-        return Response({"success": True, "message": "Document deleted."})
 
     serializer = RailwayDocumentSerializer(
         document, data=request.data, partial=(request.method == "PATCH"),
@@ -1745,31 +1828,88 @@ def verify_railway_document(request, document_id):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    verification_status = str(request.data.get("verification_status", "")).strip().title()
+    verification_status = str(
+        request.data.get("verification_status", "")
+    ).strip().title()
     if verification_status not in {"Approved", "Rejected", "Pending"}:
         return Response(
-            {"success": False, "message": "verification_status must be Approved, Rejected or Pending."},
+            {
+                "success": False,
+                "message": (
+                    "verification_status must be Approved, Rejected or Pending."
+                ),
+            },
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     document.verification_status = verification_status
-    document.verification_remarks = str(request.data.get("verification_remarks", "")).strip()
+    document.verification_remarks = str(
+        request.data.get("verification_remarks", "")
+    ).strip()
     document.verified_by = request.user
     document.verified_at = timezone.now()
-    document.save(update_fields=[
-        "verification_status", "verification_remarks", "verified_by", "verified_at"
-    ])
+
+    processing_message = ""
+    if verification_status == "Approved":
+        document.processing_status = "Processing"
+        document.processing_error = ""
+        document.save(update_fields=[
+            "verification_status", "verification_remarks",
+            "verified_by", "verified_at",
+            "processing_status", "processing_error",
+        ])
+        # Index in the background so a big PDF cannot time out this request.
+        # The Admin page shows Processing -> Completed/Failed on Refresh.
+        threading.Thread(
+            target=_index_document_in_background,
+            args=(document.pk,),
+            daemon=True,
+        ).start()
+        processing_message = " Indexing started in the background."
+    elif verification_status == "Rejected" and document.is_indexed:
+        # A rejected document must stop being answerable.
+        try:
+            from rag.ingest import delete_railway_document_vectors
+
+            delete_railway_document_vectors(document.pk)
+        except Exception:
+            logger.exception(
+                "Could not remove indexed chunks for RailwayDocument id=%s",
+                document.pk,
+            )
+        document.is_indexed = False
+        document.processing_status = "Pending"
+        document.save(update_fields=[
+            "verification_status", "verification_remarks",
+            "verified_by", "verified_at",
+            "is_indexed", "processing_status",
+        ])
+        processing_message = " Indexed RAG chunks removed."
+    else:
+        document.save(update_fields=[
+            "verification_status", "verification_remarks",
+            "verified_by", "verified_at",
+        ])
 
     ActivityLog.objects.create(
         action=f"Document {document.title} {verification_status.lower()}",
         performed_by=get_station_admin_name(request),
         activity_type="verify",
-        description=f"Document verification status changed to {verification_status}.",
+        description=(
+            f"Document verification status changed to {verification_status}."
+            f"{processing_message}"
+        ),
     )
+
     return Response({
         "success": True,
-        "message": f"Document {verification_status.lower()} successfully.",
-        "document": RailwayDocumentSerializer(document, context={"request": request}).data,
+        "message": (
+            f"Document {verification_status.lower()} successfully."
+            f"{processing_message}"
+        ),
+        "document": RailwayDocumentSerializer(
+            document, context={"request": request}
+        ).data,
     })
 
 
@@ -1800,5 +1940,3 @@ def admin_dashboard_stats(request):
             "rejected_documents": RailwayDocument.objects.filter(verification_status="Rejected").count(),
         },
     })
-
-
