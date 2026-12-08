@@ -50,8 +50,8 @@ Working demo of the full app (frontend + this backend): [watch the demo video](h
 ```mermaid
 flowchart LR
     U[User] --> F[Next.js frontend]
-    F -->|POST /api/rag/query/ {"question": "..."}| R[rag_query]
-    R -->|MMR search fetch_k=20| C[(Chroma Cloud\nRailway_Rules_Knowledge)]
+    F -->|POST /api/rag/query/| R[rag_query]
+    R -->|MMR search fetch_k=20| C[(Chroma Cloud)]
     C -->|retrieved chunks| R
     R -->|grounded prompt| G[Google Gemini]
     G -->|answer + sources| U
