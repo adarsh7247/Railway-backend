@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.14-blue) ![Django](https://img.shields.io/badge/Django-5.2-darkgreen) ![DRF](https://img.shields.io/badge/Django_REST_Framework-API-red) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Database-blue) ![LangChain](https://img.shields.io/badge/LangChain-RAG-blueviolet) ![Gemini](https://img.shields.io/badge/Google_Gemini-3_Flash-orange) ![Chroma](https://img.shields.io/badge/Chroma-Cloud-yellow)
 
-Django REST API + multi-agent RAG backend for **RailVision AI** — an assistant that answers Indian Railways passenger queries from official railway documents, with sources cited.
+Django REST API + RAG backend for **RailVision AI** — an assistant that answers Indian Railways passenger queries from official railway documents, with sources cited.
 
 Frontend: [adarsh7247/railvision-ai-frontend](https://github.com/adarsh7247/railvision-ai-frontend)
 
